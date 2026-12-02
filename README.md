@@ -1,27 +1,26 @@
 # 园区录像归档巡检与回放定位系统
 
-针对同一摄像头的录像片段重叠、嵌套和中断，读取归档事件索引，按通道找出没有录像覆盖的时段。结果保留相邻录像编号和毫秒级边界，值班人员可据此定位需要回查的片段。
+ZoneMinder 实现摄像头采集、录像事件写入、事件查询与网页回放。归档巡检扩展读取事件索引，按通道输出录像覆盖缺口及相邻事件编号。
 
-**[查看核心源码 · `event_gaps.cpp`](event_gaps.cpp)**
+## 系统源码
 
-[export_events.sql](export_events.sql) · [test.py](test.py) · [events.tsv](events.tsv)
+系统采用 [zoneminder](https://github.com/ZoneMinder/zoneminder/tree/244b5f71940fbf4b06be9937ca54783b15b91687) 的源码快照，点击下列目录或文件即可查看实现。
 
-## 快速运行
+- [摄像头采集入口](src/zmc.cpp)
+- [录像事件写入](src/zm_event.cpp)
+- [数据库结构](db/zm_create.sql.in)
+- [监控页面](web/skins/classic/views/watch.php)
+- [录像浏览与回放](web)
 
-在本仓库根目录运行。环境要求：Linux、支持 C++17 的 g++ 和 Python 3。
+[原工程构建与运行说明](README.upstream.md)
 
-```sh
-g++ -std=c++17 -Wall -Wextra -Werror event_gaps.cpp -o event_gaps
-./event_gaps 0 < events.tsv
-python3 test.py
-```
+## 本仓库扩展
 
-## 验证范围
+**[查看核心源码 · `event_gaps.cpp`](project-extensions/video-archive-audit/event_gaps.cpp)**
 
-双路合成索引只在录像 100 与 101 之间报出 600 ms 空档，另一通道连续。用 GDB 断点核对该时长，将容差改为 600 ms 后重新运行，该条告警消失。
+[扩展说明、输入样例及运行步骤](project-extensions/video-archive-audit/README.md)。运行其中命令前，将当前目录切换到 `project-extensions/video-archive-audit`。
 
-[输入格式、接口说明与更多用法](IMPLEMENTATION.md)
+板级库或第三方依赖按原工程的 `.gitmodules` 固定版本，按构建说明初始化相应子模块。
 
-## 接口与来源
+原工程的 GitHub Actions 配置保存在 `.github/upstream-workflows/`，可在本地查阅。
 
-接口或数据格式参考 zoneminder。[来源与对应版本](UPSTREAM.md)

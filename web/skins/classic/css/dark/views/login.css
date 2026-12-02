@@ -1,0 +1,42 @@
+body {
+  background-color: #222222;
+}
+
+input[type="text"] {
+  background-color: #222222;
+  color: #dddddd;
+}
+input[type="text"]:focus,
+input[type="password"]:focus {
+  background-color: #0069d9;
+  color: #dddddd;
+}
+
+input[type="password"] {
+  background-color: #222222;
+  color: #dddddd;
+}
+
+.input-group .input-group-text.material-icons {
+  color: #dddddd;
+}
+
+form {
+  border: 1px solid #303030;
+  background-color: #303030;
+  box-shadow: 0 0 6px 0 rgba(0,0,0,0.08);
+}
+
+form .alarm {
+border-bottom: 1px solid #303030;
+}
+
+.form-control::placeholder {
+  color: #dddddd;
+}
+
+#loginMessage {
+  border-left-color: #444444;
+  background-color: #2a2a2a;
+  color: #bbbbbb;
+}

@@ -1,0 +1,1408 @@
+#!@PERL_EXECUTABLE@ -wT
+#
+# ==========================================================================
+#
+# ZoneMinder Audit Script, $Date$, $Revision$
+# Copyright (C) 2001-2008 Philip Coombes
+#
+# This program is free software; you can redistribute it and/or
+# modify it under the terms of the GNU General Public License
+# as published by the Free Software Foundation; either version 2
+# of the License, or (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+#
+# ==========================================================================
+
+use strict;
+use bytes;
+
+# ==========================================================================
+#
+# These are the elements you can edit to suit your installation
+#
+# ==========================================================================
+
+use constant RECOVER_TAG => '(r)'; # Tag to append to event name when recovered
+use constant RECOVER_TEXT => 'Recovered.'; # Text to append to event notes when recovered
+
+# ==========================================================================
+#
+# You shouldn't need to change anything from here downwards
+#
+# ==========================================================================
+
+@EXTRA_PERL_LIB@
+use ZoneMinder;
+use DBI;
+use POSIX;
+use File::Find;
+use Time::HiRes qw/gettimeofday/;
+use Getopt::Long;
+use Scalar::Util qw(looks_like_number);
+use autouse 'Pod::Usage'=>qw(pod2usage);
+
+use constant EVENT_PATH => ($Config{ZM_DIR_EVENTS}=~m|/|)
+                           ? $Config{ZM_DIR_EVENTS}
+                           : ($Config{ZM_PATH_WEB}.'/'.$Config{ZM_DIR_EVENTS})
+;
+use constant ZM_AUDIT_PID => '@ZM_RUNDIR@/zmaudit.pid';
+
+
+$ENV{PATH}  = '@ZM_SCRIPT_PATH@';
+$ENV{SHELL} = '/bin/sh' if exists $ENV{SHELL};
+delete @ENV{qw(IFS CDPATH ENV BASH_ENV)};
+
+my $report = 0;
+my $interactive = 0;
+my $continuous = 0;
+my $level = 1;
+my $monitor_id = 0;
+my $version;
+my $force = 0;
+my $server_id = undef;
+my $storage_id = undef;
+
+logInit();
+
+GetOptions(
+    continuous     =>\$continuous,
+    force          =>\$force,
+    interactive    =>\$interactive,
+    'level:1'      =>\$level,
+    'monitor_id=i' =>\$monitor_id,
+    report         =>\$report,
+    'server_id=i'  =>\$server_id,
+    'storage_id|s=i' =>\$storage_id,
+    version        =>\$version
+    ) or pod2usage(-exitstatus => -1);
+
+if ( $version ) {
+  print( ZoneMinder::Base::ZM_VERSION . "\n");
+  exit(0);
+}
+if ( ($report + $interactive + $continuous) > 1 ) {
+  print( STDERR "Error, only one option may be specified\n" );
+  pod2usage(-exitstatus => -1);
+}
+
+if ( ! exists $Config{ZM_AUDIT_MIN_AGE} ) {
+  Fatal('ZM_AUDIT_MIN_AGE is not set in config.');
+}
+
+if ( -e ZM_AUDIT_PID ) {
+  local $/ = undef;
+  open FILE, ZM_AUDIT_PID or die "Couldn't open file: $!";
+  binmode FILE;
+  my $pid = <FILE>;
+  close FILE;
+  my ( $running_pid ) = ( $pid // '' ) =~ /^(\d+)$/;
+  if ( !$running_pid or !( kill(0, $running_pid) or $!{EPERM} ) ) {
+    Warning('Removing stale pid file '.ZM_AUDIT_PID.' left by pid '.($pid // '').' which is not running.');
+  } elsif ( $force ) {
+    Error("zmaudit.pl appears to already be running at pid $pid. Continuing." );
+  } else {
+    Fatal("zmaudit.pl appears to already be running at pid $pid. If not, please delete " . 
+      ZM_AUDIT_PID . " or use the --force command line option." );
+  }
+} # end if ZM_AUDIT_PID exists
+
+if ( open( my $PID, '>', ZM_AUDIT_PID ) ) {
+  print( $PID $$ );
+  close($PID);
+} else {
+  Error('Can\'t open pid file at '.ZM_PID);
+}
+
+sub HupHandler {
+  Info('Received HUP, reloading');
+  &ZoneMinder::Logger::logHupHandler();
+}
+sub TermHandler {
+  Info('Received TERM, exiting');
+  Term();
+}
+sub Term {
+  unlink ZM_AUDIT_PID;
+  exit(0);
+}
+# The Options page accepts 0, which would run the audit back to back.
+sub audit_interval {
+  my $value = shift;
+  return $value if defined($value) and $value =~ /^\d+$/ and $value >= 1;
+  Warning('ZM_AUDIT_CHECK_INTERVAL is '.(defined($value) ? "'$value'" : 'unset').', which is below the minimum of 1, using 900 seconds.');
+  return 900;
+}
+$SIG{HUP} = \&HupHandler;
+$SIG{TERM} = \&TermHandler;
+$SIG{INT} = \&TermHandler;
+
+my $dbh = zmDbConnect();
+
+$| = 1;
+
+require ZoneMinder::Monitor;
+require ZoneMinder::Storage;
+require ZoneMinder::Event;
+
+my $max_image_age = 6/24; # 6 hours
+my $max_swap_age = 24/24; # 24 hours
+# images now live under the event path
+my $image_path = EVENT_PATH;
+
+my $audit_interval = audit_interval($Config{ZM_AUDIT_CHECK_INTERVAL});
+my $loop = 1;
+my $cleaned = 0;
+MAIN: while( $loop ) {
+  ZoneMinder::Object::init_cache();
+
+  if ( $continuous ) {
+    # if we are running continuously, then just skip to the next
+    # interval, otherwise we are a one off run, so wait a second and
+    # retry until someone kills us.
+    sleep($audit_interval);
+  } else {
+    sleep 1;
+  } # end if
+
+  # After a long sleep, we may need to reconnect to the db
+  while ( ! ( $dbh and $dbh->ping() ) ) {
+    $dbh = zmDbConnect();
+    if ( ! $dbh ) {
+      Error('Unable to connect to database');
+      if ( $continuous ) {
+        # if we are running continuously, then just skip to the next
+        # interval, otherwise we are a one off run, so wait a second and
+        # retry until someone kills us.
+        sleep($audit_interval);
+      } else {
+        Term();
+      } # end if
+    } # end if
+  } # end while can't connect to the db
+
+  # -M measures file age from $^T, the time the script started. Continuous mode
+  # runs for days, so without this files made after start would never look old.
+  $^T = time();
+
+  my @Storage_Areas;
+  my @all_Storage_Areas = ZoneMinder::Storage->find();
+
+  if ( defined $storage_id ) {
+    @Storage_Areas = map { $$_{Id} == $storage_id ? $_ : () } @all_Storage_Areas;
+    if ( !@Storage_Areas ) {
+      Error("No Storage Area found with Id $storage_id");
+      Term();
+    }
+    Info("Auditing Storage Area $Storage_Areas[0]{Id} $Storage_Areas[0]{Name} at $Storage_Areas[0]{Path}");
+  } elsif ( $server_id ) {
+    @Storage_Areas = ZoneMinder::Storage->find(ServerId => $server_id);
+    if ( ! @Storage_Areas ) {
+      Error('No Storage Area found with ServerId='.$server_id);
+      Term();
+    }
+    foreach my $Storage ( @Storage_Areas ) {
+      Info('Auditing ' . $Storage->Name() . ' at ' . $Storage->Path() . ' on ' . $Storage->Server()->Name() );
+    }
+  } elsif ( $Config{ZM_SERVER_ID} ) {
+    # Another server's events would look missing here and be deleted from the db.
+    @Storage_Areas = grep { !$$_{ServerId} or ($$_{ServerId} == $Config{ZM_SERVER_ID}) } @all_Storage_Areas;
+    if ( ! @Storage_Areas ) {
+      Error('No Storage Area found for server '.$Config{ZM_SERVER_ID});
+      Term();
+    }
+    Info('Auditing Storage Areas of server '.$Config{ZM_SERVER_ID});
+  } else {
+    @Storage_Areas = ZoneMinder::Storage->find();
+    Info('Auditing All Storage Areas');
+  }
+
+  my %Monitors;
+  my $db_monitors;
+  my $monitorSelectSql = $monitor_id ? 'SELECT * FROM `Monitors` WHERE `Id`=?' : 'SELECT * FROM `Monitors` ORDER BY `Id`';
+  my $monitorSelectSth = $dbh->prepare_cached( $monitorSelectSql )
+    or Fatal( "Can't prepare '$monitorSelectSql': ".$dbh->errstr() );
+
+  my $eventSelectSql = 'SELECT `Id`, (unix_timestamp() - unix_timestamp(`StartDateTime`)) AS Age
+    FROM `Events` WHERE `MonitorId` = ?'.(@Storage_Areas ? ' AND `StorageId` IN ('.join(',',map { '?'} @Storage_Areas).')' : '' ). ' ORDER BY `Id`';
+  my $eventSelectSth = $dbh->prepare_cached( $eventSelectSql )
+    or Fatal( "Can't prepare '$eventSelectSql': ".$dbh->errstr() );
+
+  $cleaned = 0;
+  my $res = $monitorSelectSth->execute( $monitor_id ? $monitor_id : () )
+    or Fatal( "Can't execute: $monitorSelectSql ".$monitorSelectSth->errstr() );
+  while( my $monitor = $monitorSelectSth->fetchrow_hashref() ) {
+    $Monitors{$$monitor{Id}} = $monitor;
+
+    my $db_events = $db_monitors->{$monitor->{Id}} = {};
+    my $res = $eventSelectSth->execute( $monitor->{Id}, map { $$_{Id} } @Storage_Areas )
+      or Fatal( "Can't execute: ".$eventSelectSth->errstr() );
+    while ( my $event = $eventSelectSth->fetchrow_hashref() ) {
+      $db_events->{$event->{Id}} = $event->{Age};
+    }
+    Debug('Got '.int(keys(%$db_events))." events for monitor $monitor->{Id} using $eventSelectSql");
+  } # end while monitors
+
+  my $fs_monitors;
+  my %unavailable_storage;
+
+  foreach my $Storage ( @Storage_Areas ) {
+    Debug('Checking events in ' . $Storage->Path() );
+    if ( ! chdir( $Storage->Path() ) ) {
+      Error( 'Unable to change dir to ' . $Storage->Path() . ', not auditing its events' );
+      $unavailable_storage{$Storage->Id()} = 1;
+      next;
+    } # end if
+
+    # Please note that this glob will take all files beginning with a digit. 
+    foreach my $monitor ( glob('[0-9]*') ) {
+      if ( $monitor =~ /\D/ ) {
+        Debug("Weird non digit characters in $monitor");
+        next;
+      }
+      if ( $monitor_id and ( $monitor_id != $monitor ) ) {
+        Debug("Skipping monitor $monitor because we are only interested in monitor $monitor_id");
+        next;
+      }
+
+      Debug("Found filesystem monitor '$monitor'");
+      $fs_monitors->{$monitor} = {} if ! $fs_monitors->{$monitor};
+      my $fs_events = $fs_monitors->{$monitor};
+
+      # De-taint
+      ( my $monitor_dir ) = ( $monitor =~ /^(.*)$/ );
+
+      {
+        my @day_dirs = glob("$monitor_dir/[0-9][0-9]/[0-9][0-9]/[0-9][0-9]");
+        Debug(qq`Checking for Deep Events under $$Storage{Path} using glob("$monitor_dir/[0-9][0-9]/[0-9][0-9]/[0-9][0-9]") returned `. scalar @day_dirs . ' events');
+        foreach my $day_dir ( @day_dirs ) {
+          Debug("Checking day dir $day_dir");
+          ( $day_dir ) = ( $day_dir =~ /^(.*)$/ ); # De-taint
+          if ( !chdir($day_dir) ) {
+            Error("Can't chdir to '$$Storage{Path}/$day_dir': $!");
+            next;
+          }
+          if ( !opendir(DIR, '.') ) {
+            Error("Can't open directory '$$Storage{Path}/$day_dir': $!");
+            chdir($Storage->Path());
+            next;
+          }
+          my %event_ids_by_path;
+
+          my @event_links = sort { $b <=> $a } grep { -l $_ } readdir(DIR);
+          Debug("Have " . @event_links . ' event links');
+          closedir(DIR);
+
+          my $count = 0;
+          foreach my $event_link ( @event_links ) {
+            # Event links start with a period and consist of the digits of the event id. Anything else is not an event link
+            my ($event_id) = $event_link =~ /^\.(\d+)$/;
+            if ( !$event_id ) {
+              Warning("Non-event link found $event_link in $day_dir, skipping");
+              next;
+            }
+            #Event path is hour/minute/sec
+            my $event_path = readlink($event_link) // '';
+            Debug("Checking link $event_link points to: $event_path");
+
+            if ( !($event_path and -e $event_path) ) {
+              aud_print("Event link $day_dir/$event_link does not point to valid target at $event_path");
+              if ( confirm() ) {
+                ( $event_link ) = ( $event_link =~ /^(.*)$/ ); # De-taint
+                if ( unlink($event_link) ) {
+                  $cleaned = 1;
+                } else {
+                  Error("Unable to delete broken event link $day_dir/$event_link: $!");
+                }
+              }
+            } else {
+              $event_ids_by_path{$event_path} = $event_id;
+
+              my $Event = $fs_events->{$event_id} = ZoneMinder::Event->find_one(Id=>$event_id);
+							if ( ! $Event ) {
+								$Event = $fs_events->{$event_id} = new ZoneMinder::Event();
+								$$Event{Id} = $event_id;
+								$$Event{Path} = join('/', $Storage->Path(), $day_dir, $event_path);
+								$$Event{RelativePath} = join('/', $day_dir, $event_path);
+								$$Event{Scheme} = 'Deep';
+								$Event->MonitorId( $monitor_dir );
+								$Event->StorageId( $Storage->Id() );
+								$Event->DiskSpace( undef );
+							} else {
+								my $full_path = join('/', $Storage->Path(), $day_dir, $event_path);
+# Check storage id
+								if ( $Storage->Id() and !$Event->Storage()->Id() ) {
+									Info("Correcting StorageId for event $$Event{Id} from $$Event{StorageId} $$Event{Path} to $$Storage{Id} $full_path");
+									$Event->save({ StorageId=>$Storage->Id() }) if !$report;
+									$Event->Path(undef);
+								} else {
+
+									if ( $Event->Path() ne $full_path ) {
+										if ( ! (-e $Event->Path()) ) {
+											if ( $Event->StorageId() != $Storage->Id() ) {
+												Info("Correcting Storage Id for event $$Event{Id} from $$Event{StorageId} $$Event{Path} to $$Storage{Id} $full_path");
+												$Event->save({ StorageId=>$Storage->Id() }) if !$report;
+												$Event->Path(undef);
+											}
+										} else {
+											Info("Not updating path to event due to it existing at both $$Event{Path} and $event_path");
+										}
+									} # end if change of storage id
+								} # end if valid storage id
+							} # end if event found
+
+							if ( ! $Event->SaveJPEGs() ) {
+								if ( $Event->SaveJPEGs(
+										( $Event->has_capture_jpegs() ? 1 : 0 ) | ( $Event->has_analyse_jpegs() ? 2 : 0 )
+										) ) {
+									Info("Updated Event $$Event{Id} SaveJPEGs to " . $Event->SaveJPEGs());
+									$Event->save() if !$report;
+								}
+							}
+
+            } # event path exists
+          } # end foreach event_link
+            
+          # Now check for events that have lost their link
+          
+          my @time_dirs = glob('[0-9][0-9]/[0-9][0-9]/[0-9][0-9]');
+          foreach my $event_dir ( @time_dirs ) {
+            Debug("Checking time dir $event_dir");
+            ( $event_dir ) = ( $event_dir =~ /^(.*)$/ ); # De-taint
+
+            my $event_id = undef;
+						my $Event = new ZoneMinder::Event();
+						$$Event{Path} = join('/', $Storage->Path(), $day_dir, $event_dir);
+
+            my @contents = $Event->files();
+            Debug("Have " . @contents . " files in $day_dir/$event_dir");
+
+            my @mp4_files = grep( /^\d+\-video\.(?:\w+\.)?(?:mp4|mkv|webm)$/, @contents);
+            foreach my $mp4_file ( @mp4_files ) {
+              my ( $id ) = $mp4_file =~ /^([0-9]+)\-video\.(?:\w+\.)?(?:mp4|mkv|webm)$/;
+              if ( $id ) {
+                $event_id = $id;
+                Debug("Got event id from mp4 file $mp4_file => $event_id");
+                last;
+              }
+            }
+
+            if ( ! $event_id ) {
+              # Look for .id file
+              my @hidden_files = grep( /^\.\d+$/, @contents);
+              Debug('Have ' . @hidden_files . ' hidden files');
+              if ( @hidden_files ) {
+                ( $event_id ) = $hidden_files[0] =~ /^.(\d+)$/;
+              }
+            }
+
+            if ( $event_id and ! $fs_events->{$event_id} ) {
+              $fs_events->{$event_id} = $Event;
+              $$Event{Id} = $event_id;
+              $$Event{RelativePath} = join('/', $day_dir, $event_dir);
+              $$Event{Scheme} = 'Deep';
+              $Event->MonitorId( $monitor_dir );
+              $Event->StorageId( $Storage->Id() );
+              $Event->DiskSpace( undef );
+							$Event->SaveJPEGs(
+								( $Event->has_capture_jpegs() ? 1 : 0 ) | ( $Event->has_analyse_jpegs() ? 2 : 0 )
+									);
+              if ( ! $event_ids_by_path{$event_dir} ) {
+                Warning("No event link found at ".$Event->LinkPath() ." for " . $Event->to_string());
+              }
+            } else {
+              if ( $event_ids_by_path{$event_dir} ) {
+                Debug("Have an event link, leaving dir alone.");
+                next;
+              }
+              my ( undef, $year, $month, $day ) = split('/', $day_dir);
+              $year += 2000;
+              my ( $hour, $minute, $second ) = split('/', $event_dir);
+              my $StartDateTime =sprintf('%.4d-%.2d-%.2d %.2d:%.2d:%.2d', $year, $month, $day, $hour, $minute, $second);
+              my $Event = ZoneMinder::Event->find_one(
+                MonitorId=>$monitor_dir,
+                StartDateTime=>$StartDateTime,
+              );
+              if ( $Event ) {
+                Debug("Found event matching StartDateTime on monitor $monitor_dir at $StartDateTime: " . $Event->to_string());
+                next;
+              }
+              aud_print("Deleting event directories with no event id information at $day_dir/$event_dir");
+              if ( confirm() ) {
+                executeShellCommand($Config{ZM_PATH_RM}.' -rf '.$event_dir);
+                if ( -e $event_dir ) {
+                  Warning("Unable to remove event directory $day_dir/$event_dir");
+                } else {
+                  $cleaned = 1;
+                }
+              }
+            } # end if able to find id
+          } # end foreach event_dir without link
+          chdir( $Storage->Path() );
+        } # end foreach day dir
+      }
+
+      Debug("Checking for Medium Scheme Events under $$Storage{Path}/$monitor_dir");
+      {
+        my @event_dirs = glob("$monitor_dir/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/*");
+        Debug('glob("'.$monitor_dir.'/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/*") returned '.(scalar @event_dirs).' entries.');
+        foreach my $event_dir ( @event_dirs ) {
+          if ( ! -d $event_dir ) {
+            Debug("$event_dir is not a dir. Skipping");
+            next;
+          }
+          my ( $date, $event_id ) = $event_dir =~ /^$monitor_dir\/(\d{4}\-\d{2}\-\d{2})\/(\d+)$/;
+          if ( !$event_id ) {
+            Debug('Unable to parse date/event_id from '.$event_dir);
+            next;
+          }
+          my $Event = $fs_events->{$event_id} = new ZoneMinder::Event();
+          $$Event{Id} = $event_id;
+          $$Event{Scheme} = 'Medium';
+          $$Event{RelativePath} = $event_dir;
+          $Event->MonitorId( $monitor_dir );
+          $Event->StorageId( $Storage->Id() );
+          $Event->Path();
+          $Event->age();
+          Debug("Have event $$Event{Id} at $$Event{Path}");
+        } # end foreach event
+      } # end scope for medium
+
+      Debug("Checking for Medium Scheme Events under $$Storage{Path}/$monitor_dir");
+      {
+        if ( ! chdir($monitor_dir) ) {
+          Error("Can't chdir directory '$$Storage{Path}/$monitor_dir': $!");
+          next;
+        }
+        if ( ! opendir(DIR, '.') ) {
+          Error("Can't open directory '$$Storage{Path}/$monitor_dir': $!");
+          chdir($Storage->Path());
+          next;
+        }
+        # A Deep year dir holds two digit month dirs, a Shallow event dir holds only files.
+        my @temp_events = sort { $b <=> $a } grep { -d $_ && $_ =~ /^\d+$/ && !grep { -d $_ } glob("$_/[0-9][0-9]") } readdir(DIR);
+        closedir(DIR);
+        my $count = 0;
+        foreach my $event ( @temp_events ) {
+          my $Event = $fs_events->{$event} = new ZoneMinder::Event();
+          $$Event{Id} = $event;
+          $$Event{Scheme} = 'Shallow';
+          $Event->MonitorId( $monitor_dir );
+          $Event->StorageId( $Storage->Id() );
+          $Event->Path();
+          $Event->age();
+        } # end foreach event
+        chdir( $Storage->Path() );
+      }
+      Debug('Got '.int(keys(%$fs_events)).' filesystem events for monitor '.$monitor_dir);
+
+      # Report mode must not change anything
+      delete_empty_subdirs($$Storage{Path}.'/'.$monitor_dir) if !$report;
+    } # end foreach monitor
+
+    if ( $cleaned ) {
+      Debug('First stage cleaning done.  Restarting.');
+      redo MAIN;
+    }
+
+    $cleaned = 0;
+    while ( my ( $monitor_id, $fs_events ) = each(%$fs_monitors) ) {
+      if ( my $db_events = $db_monitors->{$monitor_id} ) {
+        if ( ! $fs_events ) {
+          Debug("No fs_events for database monitor $monitor_id");
+          next;
+        }
+        my @event_ids = keys %$fs_events;
+        Debug('Have ' .scalar @event_ids . ' events for monitor '.$monitor_id);
+
+        foreach my $fs_event_id ( sort { $a <=> $b } keys %$fs_events ) {
+
+          my $Event = $fs_events->{$fs_event_id};
+
+          if ( ! defined( $db_events->{$fs_event_id} ) ) {
+            # Long running zmaudits can find events that were created after we loaded all db events.
+            # So do a secondary lookup
+            if ( ZoneMinder::Event->find_one(Id=>$fs_event_id) ) {
+              Debug("$$Event{Id} found in secondary lookup.");
+              next;
+            }
+            if ( ZoneMinder::Event::is_fallback_id($fs_event_id) ) {
+              # zmc recorded it without a row because the insert failed. It is video
+              # we want, not an orphan, so leave it for zmrecover.pl to add.
+              Warning("Filesystem event $fs_event_id at $$Event{Path} was recorded without a database row. Run zmrecover.pl to add it.");
+              next;
+            }
+            my $age = $Event->age();
+
+            if ( $age and ($age > $Config{ZM_AUDIT_MIN_AGE}) ) {
+              aud_print("Filesystem event $fs_event_id at $$Event{Path} does not exist in database and is $age seconds old");
+              if ( confirm() ) {
+                $Event->delete_files();
+                delete $fs_events->{$fs_event_id};
+                # delete_files() removes nothing when the storage area has DoDelete off or the
+                # delete fails. Restarting then would find the same event again forever.
+                if ( -e $Event->Path() ) {
+                  Warning("Unable to delete files for event $fs_event_id at $$Event{Path}");
+                } else {
+                  $cleaned = 1;
+                }
+              } # end if confirm
+            } # end if old enough
+          } # end if ! in db events
+        } # end foreach fs event
+      } elsif ( ZoneMinder::Monitor->find_one(Id=>$monitor_id) ) {
+        # Created after the monitor list was read at the start of this pass.
+        Debug("Filesystem monitor '$monitor_id' found in secondary lookup.");
+      } else {
+        aud_print("Filesystem monitor '$monitor_id' in $$Storage{Path} does not exist in database");
+
+        if ( confirm() ) {
+          executeShellCommand($Config{ZM_PATH_RM}.' -rf '.$monitor_id);
+          if ( -e $$Storage{Path}.'/'.$monitor_id ) {
+            Warning("Unable to remove monitor directory $$Storage{Path}/$monitor_id");
+          } else {
+            $cleaned = 1;
+          }
+        }
+      }
+    } # end foreach monitor/filesystem events
+
+    my $monitor_links;
+    foreach my $link ( glob('*') ) {
+      next if !-l $link;
+      next if -e $link;
+
+      aud_print("Filesystem monitor link '$link' does not point to valid monitor directory");
+      if ( confirm() ) {
+        ( $link ) = ( $link =~ /^(.*)$/ ); # De-taint
+        # unlink(), not a shell rm: the link name is the monitor name, which a
+        # user with Monitors create/edit controls and which is not shell-escaped
+        # here, so rm "$link" would expand $(...) or backticks embedded in it
+        # (refs GHSA-746p-4622-p3fr). unlink removes the symlink itself, no shell.
+        if ( unlink($link) ) {
+          $cleaned = 1;
+        } else {
+          Error("Unable to remove monitor link '$link': $!");
+        }
+      }
+    } # end foreach monitor link
+  } # end foreach Storage Area
+
+  if ( $cleaned ) {
+    Debug('Events were deleted, starting again.');
+    redo MAIN;
+  }
+
+  $cleaned = 0;
+  my $deleteMonitorSql = 'DELETE LOW_PRIORITY FROM Monitors WHERE Id = ?';
+  my $deleteMonitorSth = $dbh->prepare_cached($deleteMonitorSql)
+    or Fatal("Can't prepare '$deleteMonitorSql': ".$dbh->errstr());
+  my $deleteEventSql = 'DELETE LOW_PRIORITY FROM Events WHERE Id = ?';
+  my $deleteEventSth = $dbh->prepare_cached( $deleteEventSql )
+    or Fatal("Can't prepare '$deleteEventSql': ".$dbh->errstr());
+  my $deleteFramesSql = 'DELETE LOW_PRIORITY FROM Frames WHERE EventId = ?';
+  my $deleteFramesSth = $dbh->prepare_cached( $deleteFramesSql )
+    or Fatal("Can't prepare '$deleteFramesSql': ".$dbh->errstr());
+  my $deleteStatsSql = 'DELETE LOW_PRIORITY FROM Stats WHERE EventId = ?';
+  my $deleteStatsSth = $dbh->prepare_cached( $deleteStatsSql )
+    or Fatal("Can't prepare '$deleteStatsSql': ".$dbh->errstr());
+  my $deleteEventDataSql = 'DELETE LOW_PRIORITY FROM Event_Data WHERE EventId = ?';
+  my $deleteEventDataSth = $dbh->prepare_cached( $deleteEventDataSql )
+    or Fatal("Can't prepare '$deleteEventDataSql': ".$dbh->errstr());
+
+  # Foreach database monitor and it's list of events.
+  while ( my ( $db_monitor, $db_events ) = each(%$db_monitors) ) {
+    Debug("Checking db events for monitor $db_monitor");
+    if ( ! $db_events ) {
+      Debug("Skipping db events for $db_monitor because there are none");
+      next;
+    }
+
+    # If we found the monitor in the file system
+    my $fs_events = $fs_monitors->{$db_monitor};
+
+    my @db_event_ids = sort { $a <=> $b } keys %$db_events;
+    my $db_rows;
+EVENT: foreach my $i ( 0 .. $#db_event_ids ) {
+      my $db_event = $db_event_ids[$i];
+      my $age = $$db_events{$db_event};
+      if ( $i % 1000 == 0 ) {
+        my @batch = @db_event_ids[$i .. ($i+999 < $#db_event_ids ? $i+999 : $#db_event_ids)];
+        $db_rows = $dbh->selectall_hashref('SELECT * FROM `Events` WHERE `Id` IN ('.join(',', ('?') x @batch).')', 'Id', undef, @batch)
+          or Fatal("Can't load events: ".$dbh->errstr());
+      }
+      if ( ! ($fs_events and defined( $fs_events->{$db_event} ) ) ) {
+        Debug("Don't have an fs event for $db_event");
+        my $Event = ($$db_rows{$db_event} ? ZoneMinder::Event->new($db_event, $$db_rows{$db_event}) : undef);
+        if ( ! $Event ) {
+          Debug("Event $db_event is no longer in db.  Filter probably deleted it while we were auditing.");
+          next;
+        }
+        if ( $unavailable_storage{$$Event{StorageId} // 0} ) {
+          Debug("Event $db_event is on a storage area that could not be read, leaving it alone.");
+          next;
+        }
+        Debug("Event $db_event is not in fs. Should have been at ".$Event->Path());
+        # Check for existence in other Storage Areas
+        my $relative_path = $Event->RelativePath();
+        foreach my $Storage ( $relative_path ? @all_Storage_Areas : () ) {
+          next if $$Storage{Id} == $$Event{StorageId};
+
+          my $path = $Storage->Path().'/'.$relative_path;
+          if ( -e $path ) {
+            Info("Event $$Event{Id} found at $path instead of $$Event{Path}");
+            if ( confirm('update', 'updating') ) {
+              $Event->save({StorageId=>$$Storage{Id}});
+              next EVENT;
+            }
+          } else {
+            Debug("$$Event{Id} Not found at $path");
+          }
+        } # end foreach Storage
+        if ( $Event->Archived() ) {
+          Warning("Event $$Event{Id} is Archived. Taking no further action on it.");
+          next;
+        }
+        if ( !$Event->StartDateTime() ) {
+          aud_print("Event $$Event{Id} has no start time.");
+          if ( confirm() ) {
+            $Event->delete();
+            $cleaned = 1;
+          }
+          next;
+        } 
+        if ( ! $Event->EndDateTime() ) {
+          if ( $age > $Config{ZM_AUDIT_MIN_AGE} ) {
+            aud_print("Event $$Event{Id} has no end time and is $age seconds old. Deleting it.");
+            if ( confirm() ) {
+              $Event->delete();
+              $cleaned = 1;
+            }
+            next;
+          }
+        }
+        if ( $Event->check_for_in_filesystem() ) {
+          Debug("Database event $$Event{Id} apparently exists at " . $Event->Path());
+        } else {
+          if ( $age > $Config{ZM_AUDIT_MIN_AGE} ) {
+            aud_print("Database event '$db_monitor/$db_event' does not exist at " . $Event->Path().' in filesystem, deleting');
+            if ( confirm() ) {
+              $Event->delete();
+              $cleaned = 1;
+            }
+          } else {
+            aud_print("Database event '".$Event->Path()." monitor:$db_monitor event:$db_event' does not exist in filesystem but too young to delete age: $age > MIN $Config{ZM_AUDIT_MIN_AGE}.");
+          }
+        } # end if exists in filesystem
+      } else {
+        Debug("Found fs event for id $db_event, $age seconds old at " . $$fs_events{$db_event}->Path());
+        my $Event = ($$db_rows{$db_event} ? ZoneMinder::Event->new($db_event, $$db_rows{$db_event}) : undef);
+        if ( $Event and ! $Event->check_for_in_filesystem() ) {
+          Warning('Not found at ' . $Event->Path() . ' was found at ' . $$fs_events{$db_event}->Path());
+          Warning($Event->to_string());
+          Warning($$fs_events{$db_event}->to_string());
+          $$Event{Scheme} = '' if ! defined $$Event{Scheme};
+          if ( $$fs_events{$db_event}->Scheme() ne $Event->Scheme() ) {
+            Info("Updating scheme on event $$Event{Id} from $$Event{Scheme} to $$fs_events{$db_event}{Scheme}");
+            $Event->Scheme($$fs_events{$db_event}->Scheme());
+          } 
+          if ( $$fs_events{$db_event}->StorageId() != $Event->StorageId() ) {
+            Info("Updating storage area on event $$Event{Id} from $$Event{StorageId} to $$fs_events{$db_event}{StorageId}");
+            $Event->StorageId($$fs_events{$db_event}->StorageId());
+          }
+          if ( ! $Event->StartDateTime() ) {
+            my $StartDateTime = $$fs_events{$db_event}->StartDateTime();
+            if ( ! $StartDateTime ) {
+              $StartDateTime = POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime(time_of_youngest_file($$fs_events{$db_event}->Path())));
+            }
+            Info("Updating StartDateTime on event $$Event{Id} from $$Event{StartDateTime} to $StartDateTime");
+            $Event->StartDateTime($StartDateTime);
+          }
+
+          $Event->save() if !$report;
+        } # end if Event exists in db and not in filesystem
+      } # end if ! in fs_events
+    } # foreach db_event
+  } # end foreach db_monitor
+  if ( $cleaned ) {
+    Debug('Have done some cleaning, restarting.');
+    redo MAIN;
+  }
+
+if ( $level > 1 ) {
+# Remove orphaned events (with no monitor)
+# Shouldn't be possible anymore with FOREIGN KEYS in place
+  $cleaned = 0;
+  Debug("Checking for Orphaned Events");
+  my $selectOrphanedEventsSql = 'SELECT `Events`.`Id`, `Events`.`Name`
+    FROM `Events` LEFT JOIN `Monitors` ON (`Events`.`MonitorId` = `Monitors`.`Id`)
+    WHERE isnull(`Monitors`.`Id`)';
+  my $selectOrphanedEventsSth = $dbh->prepare_cached( $selectOrphanedEventsSql )
+    or Error("Can't prepare '$selectOrphanedEventsSql': ".$dbh->errstr());
+  $res = $selectOrphanedEventsSth->execute()
+    or Error("Can't execute: ".$selectOrphanedEventsSth->errstr());
+
+  while( my $event = $selectOrphanedEventsSth->fetchrow_hashref() ) {
+    aud_print("Found orphaned event with no monitor '$event->{Id}'");
+    if ( confirm() ) {
+      if ( $res = $deleteEventSth->execute($event->{Id}) ) {
+        $cleaned = 1;
+      } else {
+        Error("Can't execute: ".$deleteEventSth->errstr());
+      }
+    }
+  }
+  redo MAIN if $cleaned;
+} # end if level > 1
+
+# Remove empty events (with no frames)
+  $cleaned = 0;
+  Debug("Checking for Events with no Frames");
+  my $selectEmptyEventsSql = 'SELECT `E`.`Id` AS `Id`, `E`.`StartDateTime`, `E`.`Archived`, `F`.`EventId` FROM `Events` AS E LEFT JOIN `Frames` AS F ON (`E`.`Id` = `F`.`EventId`)
+    WHERE isnull(`F`.`EventId`) AND now() - interval '.$Config{ZM_AUDIT_MIN_AGE}.' second > `E`.`StartDateTime`';
+  if ( my $selectEmptyEventsSth = $dbh->prepare_cached( $selectEmptyEventsSql ) ) {
+    if ( $res = $selectEmptyEventsSth->execute() ) {
+      while( my $event = $selectEmptyEventsSth->fetchrow_hashref() ) {
+        aud_print("Found empty event with no frame records '$event->{Id}' at $$event{StartDateTime}");
+        if ($$event{Archived}) {
+          aud_print("Not deleting because it is archived.");
+          next;
+        }
+        if ( confirm() ) {
+          if ( $res = $deleteEventSth->execute($event->{Id}) ) {
+            $cleaned = 1;
+          } else {
+            Error("Can't execute: ".$deleteEventSth->errstr());
+          }
+        }
+      } # end foreach row
+    } else {
+      Error("Can't execute: ".$selectEmptyEventsSth->errstr());
+    }
+  } else {
+    Error("Can't prepare '$selectEmptyEventsSql': ".$dbh->errstr());
+  }
+  redo MAIN if $cleaned;
+
+# Remove orphaned frame records
+  $cleaned = 0;
+  Debug('Checking for Orphaned Frames');
+  my $selectOrphanedFramesSql = 'SELECT DISTINCT `EventId` FROM `Frames`
+    WHERE (SELECT COUNT(*) FROM `Events` WHERE `Events`.`Id`=`EventId`)=0
+      AND `EventId` < ?';
+  my $selectOrphanedFramesSth = $dbh->prepare_cached( $selectOrphanedFramesSql )
+    or Fatal("Can't prepare '$selectOrphanedFramesSql': ".$dbh->errstr());
+  # Rows under a fallback id belong to an event zmrecover.pl has yet to add
+  $res = $selectOrphanedFramesSth->execute(ZoneMinder::Event::FALLBACK_ID_MIN())
+    or Fatal("Can't execute: ".$selectOrphanedFramesSth->errstr());
+  while( my $frame = $selectOrphanedFramesSth->fetchrow_hashref() ) {
+    aud_print("Found orphaned frame records for event '$frame->{EventId}'");
+    if ( confirm() ) {
+      $res = $deleteFramesSth->execute($frame->{EventId})
+        or Fatal("Can't execute: ".$deleteFramesSth->errstr());
+      $cleaned = 1;
+    }
+  }
+  redo MAIN if $cleaned;
+
+if ( $level > 1 ) {
+# Remove orphaned stats records
+  $cleaned = 0;
+  Debug('Checking for Orphaned Stats');
+  my $selectOrphanedStatsSql = 'SELECT DISTINCT `EventId` FROM `Stats`
+    WHERE `EventId` NOT IN (SELECT `Id` FROM `Events`)
+      AND `EventId` < ?';
+  my $selectOrphanedStatsSth = $dbh->prepare_cached( $selectOrphanedStatsSql )
+    or Fatal("Can't prepare '$selectOrphanedStatsSql': ".$dbh->errstr());
+  $res = $selectOrphanedStatsSth->execute(ZoneMinder::Event::FALLBACK_ID_MIN())
+    or Fatal("Can't execute: ".$selectOrphanedStatsSth->errstr());
+  while( my $stat = $selectOrphanedStatsSth->fetchrow_hashref() ) {
+    aud_print("Found orphaned statistic records for event '$stat->{EventId}'");
+    if ( confirm() ) {
+      $res = $deleteStatsSth->execute( $stat->{EventId} )
+        or Fatal("Can't execute: ".$deleteStatsSth->errstr());
+      $cleaned = 1;
+    }
+  }
+  redo MAIN if ( $cleaned );
+}
+
+if ( $level > 1 ) {
+# Remove orphaned event data records
+  $cleaned = 0;
+  Debug('Checking for Orphaned Event Data');
+  my $selectOrphanedEventDataSql = 'SELECT DISTINCT `EventId` FROM `Event_Data`
+    WHERE `EventId` IS NOT NULL
+      AND `EventId` NOT IN (SELECT `Id` FROM `Events`)
+      AND `EventId` < ?';
+  my $selectOrphanedEventDataSth = $dbh->prepare_cached( $selectOrphanedEventDataSql )
+    or Fatal("Can't prepare '$selectOrphanedEventDataSql': ".$dbh->errstr());
+  $res = $selectOrphanedEventDataSth->execute(ZoneMinder::Event::FALLBACK_ID_MIN())
+    or Fatal("Can't execute: ".$selectOrphanedEventDataSth->errstr());
+  while( my $event_data = $selectOrphanedEventDataSth->fetchrow_hashref() ) {
+    aud_print("Found orphaned event data records for event '$event_data->{EventId}'");
+    if ( confirm() ) {
+      $res = $deleteEventDataSth->execute( $event_data->{EventId} )
+        or Fatal("Can't execute: ".$deleteEventDataSth->errstr());
+      $cleaned = 1;
+    }
+  }
+  redo MAIN if ( $cleaned );
+}
+
+# New audit to close any events that were left open for longer than MIN_AGE seconds
+  my $selectUnclosedEventsSql =
+    'SELECT * FROM `Events` WHERE `EndDateTime` IS NULL AND `StartDateTime` < (now() - interval '.$Config{ZM_AUDIT_MIN_AGE}.' second)'.($monitor_id?' AND MonitorId=?':'');
+  my $selectUnclosedEventsSth = $dbh->prepare_cached($selectUnclosedEventsSql)
+    or Fatal("Can't prepare '$selectUnclosedEventsSql': ".$dbh->errstr());
+  $res = $selectUnclosedEventsSth->execute($monitor_id?$monitor_id:())
+    or Fatal("Can't execute: ".$selectUnclosedEventsSth->errstr());
+  while( my $event = $selectUnclosedEventsSth->fetchrow_hashref() ) {
+    aud_print("Found open event '$event->{Id}' on Monitor $event->{MonitorId} at $$event{StartDateTime}");
+    if ( confirm('close', 'closing') ) {
+      my $error = ZoneMinder::Event->new($event->{Id}, $event)->Close(RECOVER_TAG, RECOVER_TEXT);
+      Error("Unable to close event $$event{Id}: $error") if $error;
+    }
+  } # end while unclosed event
+  Debug('Done closing open events.');
+
+  $loop = $continuous;
+
+  if ( $report ) {
+    Debug('Report only, not removing old files, pruning logs or resyncing counters.');
+    last MAIN;
+  }
+
+# Now delete any old image files
+  if ( my @old_files = grep { -M > $max_image_age } <$image_path/*.{jpg,gif,wbmp}> ) {
+    aud_print('Deleting '.int(@old_files).' old images');
+    my $untainted_old_files = join( ';', @old_files );
+    ( $untainted_old_files ) = ( $untainted_old_files =~ /^(.*)$/ );
+    unlink( split( /;/, $untainted_old_files ) );
+  }
+
+  eval {
+    # Now delete any old swap files
+    ( my $swap_image_root ) = ( $Config{ZM_PATH_SWAP} =~ /^(.*)$/ ); # De-taint
+    File::Find::find( { wanted=>\&deleteSwapImage, untaint=>1 }, $swap_image_root );
+  };
+
+  # Prune the Logs table if required (excluding AUDIT entries)
+  # A number less than or equal to zero, with or without a unit, means no limit
+  $Config{ZM_LOG_DATABASE_LIMIT} =~ s/^\s+|\s+$//g if defined $Config{ZM_LOG_DATABASE_LIMIT};
+  if ( $Config{ZM_LOG_DATABASE_LIMIT}
+    and !($Config{ZM_LOG_DATABASE_LIMIT} =~ /^(\S+)/ and looks_like_number($1) and $1 <= 0) ) {
+    my $audit_level = ZoneMinder::Logger::AUDIT;
+    if ( $Config{ZM_LOG_DATABASE_LIMIT} =~ /^\d+$/ ) {
+      # Number of rows
+      my $selectLogRowCountSql = 'SELECT count(*) AS `Rows` FROM `Logs` WHERE `Level` != ?';
+      my $selectLogRowCountSth = $dbh->prepare_cached( $selectLogRowCountSql )
+        or Fatal("Can't prepare '$selectLogRowCountSql': ".$dbh->errstr());
+      $res = $selectLogRowCountSth->execute($audit_level)
+        or Fatal("Can't execute: ".$selectLogRowCountSth->errstr());
+      my $row = $selectLogRowCountSth->fetchrow_hashref();
+      my $logRows = $row->{Rows};
+      if ( $logRows > $Config{ZM_LOG_DATABASE_LIMIT} ) {
+        my $deleteLogByRowsSql = 'DELETE low_priority FROM `Logs` WHERE `Level` != ? ORDER BY `TimeKey` ASC LIMIT ?';
+        my $deleteLogByRowsSth = $dbh->prepare_cached( $deleteLogByRowsSql )
+          or Fatal("Can't prepare '$deleteLogByRowsSql': ".$dbh->errstr());
+        $res = $deleteLogByRowsSth->execute( $audit_level, $logRows - $Config{ZM_LOG_DATABASE_LIMIT} )
+          or Fatal("Can't execute: ".$deleteLogByRowsSth->errstr());
+        if ( $deleteLogByRowsSth->rows() ) {
+          aud_print('Deleted '.$deleteLogByRowsSth->rows().' log table entries by count');
+        }
+      }
+    } else {
+      # Time of record
+
+      my $log_interval = logLimitInterval($Config{ZM_LOG_DATABASE_LIMIT});
+      if (!defined $log_interval) {
+        Warning("ZM_LOG_DATABASE_LIMIT '$Config{ZM_LOG_DATABASE_LIMIT}' is not a number of rows or '<n> <unit>', not pruning logs by time");
+      } else {
+        my $deleted_rows;
+        do {
+          my $deleteLogByTimeSql =
+          'DELETE FROM `Logs`
+          WHERE `Level` != ? AND `TimeKey` < unix_timestamp(now() - interval '.$log_interval.') LIMIT 10';
+          my $deleteLogByTimeSth = $dbh->prepare_cached( $deleteLogByTimeSql )
+            or Fatal("Can't prepare '$deleteLogByTimeSql': ".$dbh->errstr());
+          $res = $deleteLogByTimeSth->execute($audit_level)
+            or Fatal("Can't execute: ".$deleteLogByTimeSth->errstr());
+          $deleted_rows = $deleteLogByTimeSth->rows();
+          aud_print("Deleted $deleted_rows log table entries by time");
+        } while ( $deleted_rows );
+      }
+    }
+  } # end if ZM_LOG_DATABASE_LIMIT
+
+  # Prune AUDIT log entries separately with their own retention period
+  my $audit_limit = $Config{ZM_LOG_AUDIT_DATABASE_LIMIT} // '';
+  $audit_limit =~ s/^\s+|\s+$//g;
+  if ( $audit_limit and !($audit_limit =~ /^(\S+)/ and looks_like_number($1) and $1 <= 0) ) {
+    my $audit_level = ZoneMinder::Logger::AUDIT;
+    if ( $audit_limit =~ /^\d+$/ ) {
+      # Number of rows
+      my $sth = $dbh->prepare_cached('SELECT count(*) AS `Rows` FROM `Logs` WHERE `Level` = ?')
+        or Fatal("Can't prepare audit log count: ".$dbh->errstr());
+      $res = $sth->execute($audit_level)
+        or Fatal("Can't execute audit log count: ".$sth->errstr());
+      my $row = $sth->fetchrow_hashref();
+      my $logRows = $row->{Rows};
+      if ( $logRows > $audit_limit ) {
+        my $del_sth = $dbh->prepare_cached('DELETE low_priority FROM `Logs` WHERE `Level` = ? ORDER BY `TimeKey` ASC LIMIT ?')
+          or Fatal("Can't prepare audit log delete: ".$dbh->errstr());
+        $res = $del_sth->execute($audit_level, $logRows - $audit_limit)
+          or Fatal("Can't execute audit log delete: ".$del_sth->errstr());
+        if ( $del_sth->rows() ) {
+          aud_print('Deleted '.$del_sth->rows().' audit log entries by count');
+        }
+      }
+    } else {
+      # Time of record
+      my $audit_interval = logLimitInterval($audit_limit);
+      if (!defined $audit_interval) {
+        Warning("ZM_LOG_AUDIT_DATABASE_LIMIT '$audit_limit' is not a number of rows or '<n> <unit>', not pruning audit logs by time");
+      } else {
+        my $deleted_rows;
+        do {
+          my $del_sth = $dbh->prepare_cached(
+            'DELETE FROM `Logs` WHERE `Level` = ? AND `TimeKey` < unix_timestamp(now() - interval '.$audit_interval.') LIMIT 10')
+            or Fatal("Can't prepare audit log time delete: ".$dbh->errstr());
+          $res = $del_sth->execute($audit_level)
+            or Fatal("Can't execute audit log time delete: ".$del_sth->errstr());
+          $deleted_rows = $del_sth->rows();
+          aud_print("Deleted $deleted_rows audit log entries by time");
+        } while ( $deleted_rows );
+      }
+    }
+  } # end if ZM_LOG_AUDIT_DATABASE_LIMIT
+
+  # Resync Event_Summaries from ground truth in Events + bucket tables.
+  #
+  # Previous implementation used multi-table UPDATEs (UPDATE Event_Summaries
+  # INNER JOIN (... FROM Events_Hour ...)) and correlated subqueries against
+  # Events. Both patterns make MariaDB take S-locks on the joined/sub-queried
+  # rows for the duration of the UPDATE statement, regardless of isolation
+  # level — which deadlocks against event_update_trigger / event_delete_trigger
+  # holding X-locks on those same bucket rows.
+  #
+  # Snapshot all five aggregations with plain SELECTs (consistent reads, no
+  # row locks), merge them per MonitorId, then issue one single-row UPDATE
+  # per monitor against Event_Summaries. Each UPDATE only X-locks the one ES
+  # row it targets and reads no other table, so it can't form a cycle with
+  # the trigger writers.
+  #
+  # Atomicity: zmaudit guards each per-monitor UPDATE with a CAS predicate
+  # built from the ES values we read at snapshot time (see "Read current ES
+  # values" below). If a concurrent trigger writer adjusts ES between our
+  # snapshot and our UPDATE, the WHERE doesn't match and we leave their
+  # adjustment in place — necessary here because TotalEvents/ArchivedEvents
+  # have no zmstats correction path, so an overwrite would persist until
+  # the next zmaudit pass. zmstats can skip CAS because its TX holds the
+  # bucket X-locks that gate the trigger writers updating its column set.
+  {
+    my %agg;
+    # All-or-nothing per column group: a transient SELECT failure must not
+    # cause the per-monitor UPDATE phase to write 0 over valid counters.
+    # Track which column groups are safe to write; skip the others entirely
+    # — zmaudit will resync them on its next pass.
+    my %ok = (events => 0, h => 0, d => 0, w => 0, m => 0);
+
+    my $events_rows = $dbh->selectall_arrayref(q{
+      SELECT MonitorId,
+             COUNT(Id),
+             COALESCE(SUM(CASE WHEN DiskSpace IS NOT NULL THEN DiskSpace ELSE 0 END), 0),
+             COUNT(CASE WHEN Archived = 1 THEN 1 END),
+             COALESCE(SUM(CASE WHEN Archived = 1 AND DiskSpace IS NOT NULL THEN DiskSpace ELSE 0 END), 0)
+      FROM Events
+      GROUP BY MonitorId
+    });
+    if ($dbh->err()) {
+      Error("zmaudit Events aggregate failed: ".$dbh->errstr());
+    } else {
+      $ok{events} = 1;
+      for my $r (@$events_rows) {
+        $agg{$r->[0]}{total_c}    = $r->[1];
+        $agg{$r->[0]}{total_s}    = $r->[2];
+        $agg{$r->[0]}{archived_c} = $r->[3];
+        $agg{$r->[0]}{archived_s} = $r->[4];
+      }
+    }
+
+    foreach my $bucket (
+      ['Events_Hour',  'h'],
+      ['Events_Day',   'd'],
+      ['Events_Week',  'w'],
+      ['Events_Month', 'm'],
+    ) {
+      my ($table, $key) = @$bucket;
+      my $rows = $dbh->selectall_arrayref(
+        "SELECT MonitorId, COUNT(*), COALESCE(SUM(DiskSpace), 0) FROM $table GROUP BY MonitorId"
+      );
+      if ($dbh->err()) {
+        Error("zmaudit $table aggregate failed: ".$dbh->errstr());
+        next;
+      }
+      $ok{$key} = 1;
+      for my $r (@$rows) {
+        $agg{$r->[0]}{$key.'_c'} = $r->[1];
+        $agg{$r->[0]}{$key.'_s'} = $r->[2];
+      }
+    }
+
+    # Read current ES values alongside the enumerate so we can:
+    #   1. Skip rows that already match the aggregate snapshot (no-op).
+    #   2. CAS-guard the UPDATE so a concurrent trigger writer (zmc insert
+    #      path, event_delete_trigger updating TotalEvents/ArchivedEvents,
+    #      Events_*_update_trigger updating bucket disk-space) that adjusts
+    #      ES between our snapshot and our write doesn't get clobbered.
+    # TotalEvents/ArchivedEvents have no zmstats correction path, so without
+    # CAS a transient race could leave drift until the next zmaudit pass.
+    my %current;
+    my $enumerate_ok = 0;
+    my $existing = $dbh->selectall_arrayref(q{
+      SELECT MonitorId,
+             TotalEvents, TotalEventDiskSpace,
+             ArchivedEvents, ArchivedEventDiskSpace,
+             HourEvents, HourEventDiskSpace,
+             DayEvents, DayEventDiskSpace,
+             WeekEvents, WeekEventDiskSpace,
+             MonthEvents, MonthEventDiskSpace
+        FROM Event_Summaries
+    });
+    if ($dbh->err()) {
+      Error("zmaudit Event_Summaries enumerate failed: ".$dbh->errstr());
+    } else {
+      $enumerate_ok = 1;
+      for my $r (@$existing) {
+        my $mid = $r->[0];
+        $agg{$mid} ||= {};
+        $current{$mid} = {
+          total_c    => $r->[1],  total_s    => $r->[2],
+          archived_c => $r->[3],  archived_s => $r->[4],
+          h_c        => $r->[5],  h_s        => $r->[6],
+          d_c        => $r->[7],  d_s        => $r->[8],
+          w_c        => $r->[9],  w_s        => $r->[10],
+          m_c        => $r->[11], m_s        => $r->[12],
+        };
+      }
+    }
+
+    # Build SET and CAS-guard parallel lists for the column groups we
+    # successfully read. Each entry: [SET piece, CAS piece, %agg key].
+    my @set_pieces;
+    if ($ok{events}) {
+      push @set_pieces,
+        ['TotalEvents=?',            'TotalEvents<=>?',            'total_c'],
+        ['TotalEventDiskSpace=?',    'TotalEventDiskSpace<=>?',    'total_s'],
+        ['ArchivedEvents=?',         'ArchivedEvents<=>?',         'archived_c'],
+        ['ArchivedEventDiskSpace=?', 'ArchivedEventDiskSpace<=>?', 'archived_s'];
+    }
+    for my $bucket (['h','Hour'], ['d','Day'], ['w','Week'], ['m','Month']) {
+      my ($key, $col) = @$bucket;
+      next unless $ok{$key};
+      push @set_pieces,
+        ["${col}Events=?",         "${col}Events<=>?",         $key.'_c'],
+        ["${col}EventDiskSpace=?", "${col}EventDiskSpace<=>?", $key.'_s'];
+    }
+
+    if (@set_pieces) {
+      my $sql = 'UPDATE Event_Summaries SET '.
+        join(', ', map { $_->[0] } @set_pieces).
+        ' WHERE MonitorId=? AND '.
+        join(' AND ', map { $_->[1] } @set_pieces);
+
+      my $update_attempted = 0;
+      my $update_failed    = 0;
+      my $update_deferred  = 0;  # CAS lost — concurrent writer adjusted ES
+      my $update_skipped   = 0;  # already correct, no UPDATE needed
+      for my $mid (sort { $a <=> $b } keys %agg) {
+        my $a = $agg{$mid};
+        my $c = $current{$mid};
+        next if !$c;  # monitor exists in aggregates but not ES; original behavior was to skip
+        my @target = map { $a->{$_->[2]} // 0 } @set_pieces;
+        my @cas    = map { $c->{$_->[2]} } @set_pieces;
+        # Skip rows where the snapshot already matches every target column.
+        # Compare as strings, not numerics: Perl's != coerces to NV (double)
+        # and collapses BIGINTs above 2^53 to the same value, which would
+        # produce false "already correct" skips that persist across passes.
+        # DBI binds these scalars as strings anyway, so string compare is
+        # the same equality the database will see.
+        my $needs_update = 0;
+        for my $i (0 .. $#set_pieces) {
+          if (!defined $cas[$i] or "$cas[$i]" ne "$target[$i]") { $needs_update = 1; last; }
+        }
+        if (!$needs_update) { $update_skipped++; next; }
+        $update_attempted++;
+        my $rv = ZoneMinder::Database::zmDbDo(
+          $sql,
+          @target, $mid, @cas
+        );
+        if (!defined $rv) {
+          $update_failed++;
+        } elsif ($rv == 0) {
+          $update_deferred++;
+        }
+      }
+      my @skipped_aggs = grep { !$ok{$_} } qw(events h d w m);
+      if (!@skipped_aggs and !$update_failed and $enumerate_ok) {
+        if ($update_deferred or $update_skipped) {
+          aud_print("Finished resyncing Event_Summaries ($update_attempted attempted, $update_deferred deferred to concurrent writers, $update_skipped no-op)");
+        } else {
+          aud_print('Finished resyncing Event_Summaries from Events + bucket tables');
+        }
+      } else {
+        aud_print(sprintf(
+          'Partial Event_Summaries resync: skipped aggregates [%s], enumerate %s, %d/%d UPDATE(s) failed, %d deferred',
+          join(',', @skipped_aggs) || 'none',
+          $enumerate_ok ? 'ok' : 'failed',
+          $update_failed, $update_attempted, $update_deferred
+        ));
+      }
+    } else {
+      Error('zmaudit: every Event_Summaries aggregate SELECT failed; skipping resync');
+    }
+  }
+
+  # Storage DiskSpace resync. Unlike Event_Summaries, Storage.DiskSpace is
+  # NOT maintained by DB triggers — Event::delete and the event-finalize
+  # paths do their own +/- adjustments in application code. So overwriting
+  # with a stale absolute snapshot would actively undo a concurrent
+  # adjustment instead of being self-corrected next pass.
+  #
+  # CAS pattern: read DiskSpace alongside the SUM snapshot, then UPDATE
+  # WHERE DiskSpace is still the value we observed. If a concurrent writer
+  # adjusted it between the SELECT and the UPDATE, the WHERE won't match
+  # and we leave their newer adjustment in place. Next zmaudit pass picks
+  # up any residual drift.
+  {
+    my $storage_done = 0;
+    my $events_rows = $dbh->selectall_arrayref(
+      'SELECT StorageId, COALESCE(SUM(DiskSpace), 0) FROM Events GROUP BY StorageId'
+    );
+    if ($dbh->err()) {
+      Error('zmaudit Storage aggregate failed: '.$dbh->errstr());
+    } else {
+      my %disk = map { $_->[0] => $_->[1] } grep { defined $_->[0] } @$events_rows;
+      my $storage_rows = $dbh->selectall_arrayref('SELECT Id, DiskSpace FROM Storage');
+      if ($dbh->err()) {
+        Error('zmaudit Storage enumerate failed: '.$dbh->errstr());
+      } else {
+        my $attempted = 0;
+        my $failed    = 0;
+        my $deferred  = 0;
+        for my $r (@$storage_rows) {
+          my ($sid, $current) = @$r;
+          my $target = $disk{$sid} // 0;
+          # Skip if already correct (avoids redundant X-locks). Compare as
+          # strings to avoid the BIGINT/NV precision-collapse trap — see
+          # the Event_Summaries loop comment for the same issue.
+          next if defined $current and "$current" eq "$target";
+          $attempted++;
+          # MariaDB null-safe equality (<=>) handles NULL DiskSpace.
+          my $rv = ZoneMinder::Database::zmDbDo(
+            'UPDATE Storage SET DiskSpace=? WHERE Id=? AND DiskSpace <=> ?',
+            $target, $sid, $current
+          );
+          if (!defined $rv) {
+            $failed++;
+          } elsif ($rv == 0) {
+            # CAS lost: concurrent writer adjusted DiskSpace. Leave theirs.
+            $deferred++;
+          }
+        }
+        if (!$failed) {
+          if ($deferred) {
+            aud_print("Updated Storage DiskSpace ($attempted attempted, $deferred deferred to concurrent writers)");
+          } else {
+            aud_print('Finished updating Storage DiskSpace');
+          }
+          $storage_done = 1;
+        } else {
+          aud_print("Partial Storage DiskSpace update: $failed/$attempted row(s) failed");
+        }
+      }
+    }
+    Error('zmaudit Storage DiskSpace resync did not complete') if !$storage_done;
+  }
+};
+
+Term();
+
+sub aud_print {
+  my $string = shift;
+  if ( !$continuous ) {
+    print($string);
+    print "\n";
+  } else {
+    Info($string);
+  }
+}
+
+sub confirm {
+  my $prompt = shift || 'delete';
+  my $action = shift || 'deleting';
+
+  my $yesno = 0;
+  if ( $report ) {
+    print("\n");
+  } elsif ( $interactive ) {
+    print(", $prompt Y/n/q: ");
+    my $char = <>;
+    if ( !defined $char ) {
+      Info('No answer on stdin, exiting');
+      Term();
+    }
+    chomp($char);
+    if ( lc($char) eq 'q' ) {
+      Term();
+    }
+    if ( $char eq '' ) {
+      $char = 'y';
+    }
+    $yesno = ( $char =~ /[yY]/ );
+  } else {
+    if ( !$continuous ) {
+      print(", $action\n");
+    } else {
+      Info($action);
+    }
+    $yesno = 1;
+  }
+  return $yesno;
+}
+
+sub deleteSwapImage {
+  my $file = $_;
+
+  return if $file =~ /^\./;
+
+  if ( $file !~ /^zmswap-/ ) {
+    Debug("Not a swap image: $file");
+    return;
+  }
+
+# Ignore directories
+  if ( -d $file ) {
+    return;
+  }
+
+  if ( -M $file > $max_swap_age ) {
+    ( $file ) = ( $file =~ /^(.*)$/ );
+  
+    Debug( "Deleting $file" );
+    unlink( $file );
+  }
+}
+
+# Deletes empty sub directories of the given path.
+# Does not delete the path if empty. Is not meant to be recursive.
+# Assumes absolute path
+sub delete_empty_subdirs {
+  my $DIR;
+  if ( !opendir($DIR, $_[0]) ) {
+    Error("delete_empty_subdirs: Can't open directory '/$_[0]': $!" );
+    return;
+  }
+  my @contents = map { ( $_ eq '.' or $_ eq '..' ) ? () : $_ } readdir( $DIR );
+  Debug("delete_empty_subdirectories $_[0] has " . @contents .' entries:' . ( @contents < 2 ? join(',',@contents) : '' ));
+  my @dirs = map { -d $_[0].'/'.$_ ? $_ : () } @contents;
+  Debug("Have " . @dirs . " dirs");
+  foreach ( @dirs ) {
+    delete_empty_directories( $_[0].'/'.$_ );
+  }
+  closedir($DIR);
+}
+
+# Assumes absolute path
+sub delete_empty_directories {
+  my $DIR;
+  if ( !opendir($DIR, $_[0]) ) {
+    Error("delete_empty_directories: Can't open directory '/$_[0]': $!" );
+    return;
+  }
+  my @contents = map { ( $_ eq '.' or $_ eq '..' ) ? () : $_ } readdir($DIR);
+  #Debug("delete_empty_directories $_[0] has " . @contents .' entries:' . ( @contents <= 2 ? join(',',@contents) : '' ));
+  my @dirs = map { -d $_[0].'/'.$_ ? $_ : () } @contents;
+  if ( @dirs ) {
+    Debug('Have ' . @dirs . " dirs in $_[0]");
+    foreach ( @dirs ) {
+      delete_empty_directories($_[0].'/'.$_);
+    }
+#Reload, since we may now be empty
+    rewinddir $DIR;
+    @contents = map { ($_ eq '.' or $_ eq '..') ? () : $_ } readdir($DIR);
+  }
+  closedir($DIR);
+  if ( ! @contents ) {
+    ( my $dir ) = ( $_[0] =~ /^(.*)$/ );
+    Debug("Unlinking $dir because it's empty");
+    if ( ! rmdir $dir ) {
+      Error("Unable to unlink $dir: $!");
+    }
+  } 
+} # end sub delete_empty_directories
+
+# The idea is that the youngest file in the event directory gives us the event starttime
+sub time_of_youngest_file {
+  my $dir = shift;
+
+  if ( ! opendir(DIR, $dir) ) {
+    Error("Can't open directory '$dir': $!");
+    return;
+  }
+  my $youngest = (stat($dir))[9];
+  Debug("stat of dir $dir is $youngest");
+  foreach my $file ( readdir( DIR ) ) {
+    next if $file =~ /^\./;
+    $_ = (stat("$dir/$file"))[9];
+    if ($_ and ($_ < $youngest)) {
+      $youngest = $_;
+      Debug("Found younger file $file at $youngest");
+    }
+  }
+  closedir(DIR);
+  return $youngest;
+} # end sub time_of_youngest_file
+
+1;
+__END__
+
+=head1 NAME
+
+zmaudit.pl - ZoneMinder event file system and database consistency checker
+
+=head1 SYNOPSIS
+
+ zmaudit.pl [-r,-report|-i,-interactive]
+
+=head1 DESCRIPTION
+
+This script checks for consistency between the event filesystem and
+the database. If events are found in one and not the other they are
+deleted (optionally). Additionally any monitor event directories that
+do not correspond to a database monitor are similarly disposed of.
+However monitors in the database that don't have a directory are left
+alone as this is valid if they are newly created and have no events
+yet.
+
+=head1 OPTIONS
+
+ -c, --continuous           - Run continuously
+ -f, --force                - Run even if pid file exists
+ -i, --interactive          - Ask before applying any changes
+ -m, --monitor_id           - Only consider the given monitor
+ -l, --level                - Audit level, 2 also checks for orphaned events, stats and event data
+ -r, --report               - Just report don't actually do anything
+     --server_id            - Only audit the storage areas of the given server
+ -s, --storage_id           - Specify a storage area to audit instead of all
+ -v, --version              - Print the installed version of ZoneMinder
+
+=cut
