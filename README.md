@@ -1,6 +1,6 @@
 # 园区录像归档巡检与回放定位系统
 
-值班人员可以从录像事件索引查出哪一路摄像头、哪一段时间没有录像覆盖，并拿到缺口前后的两个事件编号，回到录像页面定位。巡检只读取索引，无需解码视频。
+巡检程序读取 ZoneMinder 的录像事件索引，按摄像头查找没有录像覆盖的时段，并输出缺口前后的两个事件编号。值班人员可以据此定位回放，无需解码视频。
 
 ## 检查两路摄像头的录像缺口
 
@@ -30,8 +30,4 @@ monitor_id  previous_event  next_event  gap_start_ms  gap_end_ms  gap_ms
 
 - [查看核心源码 · event_gaps.cpp](project-extensions/video-archive-audit/event_gaps.cpp)
 - [摄像头采集入口](src/zmc.cpp) · [录像事件写入](src/zm_event.cpp) · [数据库结构](db/zm_create.sql.in) · [监控页面](web/skins/classic/views/watch.php) · [录像浏览与回放](web)
-- [回归测试](project-extensions/video-archive-audit/test.py)
-
-## 开源组件与许可
-
-ZoneMinder 提供摄像头采集、录像归档与网页回放。 [ZoneMinder 固定版本](https://github.com/ZoneMinder/zoneminder/tree/244b5f71940fbf4b06be9937ca54783b15b91687) · [构建文档](README.upstream.md) · [许可说明](COPYING)
+- [回归测试](project-extensions/video-archive-audit/test.py) · [ZoneMinder 工程文档](README.upstream.md)
