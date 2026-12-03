@@ -1,33 +1,39 @@
 # 园区录像归档巡检与回放定位系统
 
-巡检程序读取 ZoneMinder 的录像事件索引，按摄像头查找没有录像覆盖的时段，并输出缺口前后的两个事件编号。值班人员可以据此定位回放，无需解码视频。
+值班人员想查“哪一路摄像头在哪段时间没有录像可回放”，通常只能拖动时间轴逐段找。ZoneMinder 按事件保存录像和起止时间。巡检程序直接扫描事件索引，为每个空档给出摄像头、起止时间和相邻的录像编号，值班人员可以据此定位回放。
 
-## 检查两路摄像头的录像缺口
+## 从四条索引找到一个空档
 
-示例的两个通道各有两段录像。[事件索引](project-extensions/video-archive-audit/events.tsv) 每行依次为摄像头编号、事件编号、开始和结束时间，时间单位是毫秒。
+[events.tsv](project-extensions/video-archive-audit/events.tsv) 用毫秒表示时间，每行有摄像头编号、事件编号、开始时间和结束时间。两个摄像头的记录交错排列。
 
-运行环境为 Linux、支持 C++17 的 g++ 和 Python 3。
+| 摄像头 | 前一段录像 | 后一段录像 | 巡检结果 |
+| --- | --- | --- | --- |
+| 1 | 事件 100，1000–2000 ms | 事件 101，2600–2900 ms | 2000–2600 ms 空缺，共 600 ms |
+| 2 | 事件 200，1000–2000 ms | 事件 201，2000–2700 ms | 首尾相接 |
+
+容差设为 0 时，程序输出以下一条记录。容差设为 600 ms 时只剩表头，因为只报告**严格超过**容差的间隔。
+
+```text
+monitor_id	previous_event	next_event	gap_start_ms	gap_end_ms	gap_ms
+1	100	101	2000	2600	600
+```
+
+## 重叠录像怎样计入覆盖范围
+
+巡检程序按摄像头、开始时间和事件编号排序，逐路维护当前覆盖到的最远结束时间，以及达到这个边界的事件编号。短录像嵌在长录像中时，扫描会继续使用长录像的结束时间；否则下一段录像可能被错误标为空档。切换摄像头时，覆盖区间重新开始计算。
+
+实际使用时，用 [事件导出查询](project-extensions/video-archive-audit/export_events.sql) 从 MySQL 读取已结束、时长为正的录像。查询时区应与库中时间一致。报告反映事件索引的覆盖情况；对于移动侦测录像，业务上的静默期本身也可能表现为空档。
+
+## 复现与回归
+
+在仓库根目录执行，需要 Linux、g++ 和 Python 3。
 
 ```sh
 cd project-extensions/video-archive-audit
 g++ -std=c++17 -Wall -Wextra -Werror event_gaps.cpp -o event_gaps
 ./event_gaps 0 < events.tsv
+./event_gaps 600 < events.tsv
 python3 test.py
 ```
 
-摄像头 1 的事件 100 在 2000 ms 结束，事件 101 在 2600 ms 开始。摄像头 2 的两段录像首尾相接。运行后只有一行缺口记录。
-
-```text
-monitor_id  previous_event  next_event  gap_start_ms  gap_end_ms  gap_ms
-1           100             101         2000          2600        600
-```
-
-程序按摄像头和开始时间排序，扫描时保留已经覆盖的最远结束时间，嵌套片段不会缩短覆盖区间。命令的参数是允许的缺口毫秒数。改用 `./event_gaps 600 < events.tsv` 时，这条 600 ms 的记录也会被过滤。
-
-核对实际录像时，用 [SQL 查询](project-extensions/video-archive-audit/export_events.sql) 导出已结束事件的这四列，再把导出结果传给同一条命令。
-
-## 实现与文档
-
-- [查看核心源码 · event_gaps.cpp](project-extensions/video-archive-audit/event_gaps.cpp)
-- [摄像头采集入口](src/zmc.cpp) · [录像事件写入](src/zm_event.cpp) · [数据库结构](db/zm_create.sql.in) · [监控页面](web/skins/classic/views/watch.php) · [录像浏览与回放](web)
-- [回归测试](project-extensions/video-archive-audit/test.py) · [ZoneMinder 工程文档](README.upstream.md)
+回归测试另用乱序、嵌套和短时抖动的索引核对覆盖边界，也检查重复事件编号、结束早于开始及额外字段的输入。格式错误会给出行号并以状态码 2 退出。
